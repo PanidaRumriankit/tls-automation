@@ -76,3 +76,11 @@ docker compose run --rm certbot renew
 # Apply new certs to Nginx
 docker compose exec nginx nginx -s reload
 ```
+
+### 4. Automation (Optional)
+
+You can automate this by adding a cron job (`crontab -e`):
+
+```cron
+0 3 * * * cd /path/to/tls-automation && docker compose run --rm certbot renew && docker compose exec nginx nginx -s reload
+```
