@@ -2,121 +2,115 @@
 
 ## What I Did
 
-I implemented a dual-container architecture using **Docker Compose** to handle web serving and certificate management independently.
+I implemented an automated TLS certificate management system using **nginx-proxy** and **acme-companion**. This approach achieves clean separation of concerns — the application container has no knowledge of where certificates come from or how they're managed.
 
-### 1. Orchestrated Dependency
+### Architecture
 
-The system uses two services:
+| Container | Role |
+|-----------|------|
+| **nginx-proxy** | Reverse proxy that auto-discovers containers via Docker socket and routes traffic based on `VIRTUAL_HOST` env var |
+| **acme-companion** | Watches running containers, automatically provisions and renews Let's Encrypt certificates for any container with `LETSENCRYPT_HOST` set |
+| **app** | Your application — just needs two env vars, zero knowledge of TLS infrastructure |
 
-- **Nginx**: An instance serves as the gateway. It handles the `/.well-known/acme-challenge/` requests for domain validation and serves the final HTTPS content.
-- **Certbot**: A container that specialized in interacting with Let's Encrypt APIs to request and renew certificates.
+### Why This is Better Than Hardcoded Certs
 
-### 2. Shared Volume Strategy
+The old approach coupled nginx directly to Let's Encrypt paths:
 
-The connection between these services is handled via two shared volumes:
+```nginx
+# BAD — nginx is coupled to the cert provider
+ssl_certificate /etc/letsencrypt/live/lab072.kasetsart.university/fullchain.pem;
+ssl_certificate_key /etc/letsencrypt/live/lab072.kasetsart.university/privkey.pem;
+```
 
-- `certbot/www`: A shared webroot where Certbot places temporary challenge files and Nginx serves them to the public internet.
-- `certbot/conf`: The vault where certificates are stored. Nginx mounts this with read-only permissions to consume the `.pem` files without being able to modify them.
+With nginx-proxy + acme-companion, the app container just declares intent:
 
-### 3. Pre-configured Nginx
+```yaml
+environment:
+  - VIRTUAL_HOST=lab072.kasetsart.university
+  - LETSENCRYPT_HOST=lab072.kasetsart.university
+```
 
-I've already prepared the `default.conf` to handle both:
+The infrastructure handles everything else. Swap certbot for another ACME client? The app doesn't change. Switch from Let's Encrypt to another CA? The app doesn't change.
 
-- **Port 80**: Redirects all traffic to HTTPS, except for ACME challenge requests.
-- **Port 443**: Terminates SSL using the paths provided by Let's Encrypt.
+### How It Works
+
+1. **nginx-proxy** reads the Docker socket to discover containers with `VIRTUAL_HOST`
+2. It auto-generates nginx config files in `/etc/nginx/conf.d/`
+3. **acme-companion** watches for containers with `LETSENCRYPT_HOST`
+4. It provisions certs via ACME challenge and stores them in a shared `certs` volume
+5. nginx-proxy picks up certs from the shared volume — no hardcoded paths
+
+### Cert Storage
+
+Certificates are stored in a Docker named volume (`certs`), mounted:
+- **Read-write** by acme-companion (provisions/renews)
+- **Read-only** by nginx-proxy (serves traffic)
+
+This keeps certs out of the repo and decoupled from application code.
 
 ---
 
 ## How to Use It
 
-### Quick Setup
+### Prerequisites
 
-For a new VM, use the setup script:
-```bash
-./setup.sh lab072.kasetsart.university panida.rum@ku.th
-```
+- Docker and Docker Compose installed on your VM
+- Domain (`lab072.kasetsart.university`) pointing to your server's IP
+- Ports 80 and 443 open
 
-### Manual Setup
-
-### 1. Prerequisites
-
-Ensure you have **Docker** and **Docker Compose** installed on your VM, and that your domain (`lab072.kasetsart.university`) is pointing to your server's IP.
-
-### 2. The Initial "Bootstrapping"
-
-Nginx won't start if it can't find the certificate files referenced in the 443 block. But we need Nginx running on port 80 for Certbot to verify domain ownership. So the first-time setup goes like this:
-
-1. **Comment out the port 443 block** in `nginx/conf.d/default.conf` so Nginx can start with only port 80.
-
-2. **Start Nginx (HTTP only)**:
-
-   ```bash
-   docker compose up -d nginx
-   ```
-
-3. **Acquire the Certificate**:
-   Run this one-time command to get your certs:
-
-   ```bash
-   docker compose run --rm certbot certonly \
-     --webroot \
-     --webroot-path=/var/www/certbot \
-     --email panida.rum@ku.th \
-     --agree-tos \
-     --no-eff-email \
-     -d lab072.kasetsart.university
-   ```
-
-4. **Uncomment the port 443 block** in `nginx/conf.d/default.conf` now that the cert files exist.
-
-5. **Restart Nginx** to apply the HTTPS config:
-   ```bash
-   docker compose down
-   docker compose up -d
-   ```
-
-### 3. Renewing Certificates
-
-Renewal is simple and zero-downtime:
+### Deploy
 
 ```bash
-# Run renewal
-docker compose run --rm certbot renew
-
-# Apply new certs to Nginx
-docker compose exec nginx nginx -s reload
+docker compose up -d
 ```
 
-### 4. Automation (Optional)
+That's it. No manual bootstrapping, no commenting out config blocks, no step-by-step process. The acme-companion will:
 
-You can automate this by adding a cron job (`crontab -e`):
+1. Wait for nginx-proxy to be ready
+2. Detect the `app` container's `LETSENCRYPT_HOST` env var
+3. Request a certificate from Let's Encrypt via HTTP-01 challenge
+4. Store it in the `certs` volume
+5. nginx-proxy automatically picks it up
 
-```cron
-0 3 * * * cd /path/to/tls-automation && ./renew.sh
+Check cert status:
+```bash
+docker compose exec acme-companion ls -la /etc/nginx/certs/
 ```
 
-Or manually:
-```cron
-0 3 * * * cd /path/to/tls-automation && docker compose run --rm certbot renew && docker compose exec nginx nginx -s reload
+### Adding a New App
+
+To add another service behind the same proxy, just add a container with the right env vars:
+
+```yaml
+  my-other-app:
+    image: my-app:latest
+    environment:
+      - VIRTUAL_HOST=myapp.lab072.kasetsart.university
+      - LETSENCRYPT_HOST=myapp.lab072.kasetsart.university
 ```
 
-## Modern SSL Configuration
+No other config changes needed. The proxy and cert provisioning are fully automatic.
 
-The nginx configuration now includes:
+### Renewal
 
-1. **TLS 1.2 and 1.3 only** - No older, insecure protocols
-2. **Strong cipher suites** - Modern ciphers with forward secrecy
-3. **HSTS** - Strict-Transport-Security header with 2-year max-age
-4. **OCSP stapling** - For faster certificate validation (when supported)
-5. **HTTP → HTTPS redirect** - All HTTP traffic is redirected to HTTPS
+Cert renewal is automatic. acme-companion checks daily and renews certs within 30 days of expiry. Zero manual intervention.
+
+To force a renewal check:
+```bash
+docker compose exec acme-companion /app/signal_le_service
+```
+
+---
 
 ## Testing
 
-Test your SSL configuration with:
 ```bash
-# Test with SSL Labs
-https://www.ssllabs.com/ssltest/analyze.html?d=lab072.kasetsart.university
+# Check HTTPS works
+curl -I https://lab072.kasetsart.university
 
-# Test with openssl
-echo | openssl s_client -connect lab072.kasetsart.university:443 -servername lab072.kasetsart.university
+# Check cert details
+echo | openssl s_client -connect lab072.kasetsart.university:443 -servername lab072.kasetsart.university 2>/dev/null | openssl x509 -noout -subject -issuer -dates
+
+# SSL Labs test
+https://www.ssllabs.com/ssltest/analyze.html?d=lab072.kasetsart.university
 ```
