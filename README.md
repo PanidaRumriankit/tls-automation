@@ -1,4 +1,4 @@
-# TLS Automation for lab067.kasetsart.university
+# TLS Automation for lab072.kasetsart.university
 
 ## What I Did
 
@@ -29,40 +29,50 @@ I've already prepared the `default.conf` to handle both:
 
 ## How to Use It
 
+### Quick Setup
+
+For a new VM, use the setup script:
+```bash
+./setup.sh lab072.kasetsart.university panida.rum@ku.th
+```
+
+### Manual Setup
+
 ### 1. Prerequisites
 
-Ensure you have **Docker** and **Docker Compose** installed on your VM, and that your domain (`lab067.kasetsart.university`) is pointing to your server's IP.
+Ensure you have **Docker** and **Docker Compose** installed on your VM, and that your domain (`lab072.kasetsart.university`) is pointing to your server's IP.
 
 ### 2. The Initial "Bootstrapping"
 
-Because Nginx requires certificate files to start in SSL mode, we follow this sequence:
+Nginx won't start if it can't find the certificate files referenced in the 443 block. But we need Nginx running on port 80 for Certbot to verify domain ownership. So the first-time setup goes like this:
 
-1. **Start Nginx**:
+1. **Comment out the port 443 block** in `nginx/conf.d/default.conf` so Nginx can start with only port 80.
+
+2. **Start Nginx (HTTP only)**:
 
    ```bash
    docker compose up -d nginx
    ```
 
-   _(Note: If Nginx fails to start because certs are missing, you may need to temporarily comment out the port 443 section in `nginx/conf.d/default.conf` and then uncomment it after the next step.)_
-
-2. **Acquire the Certificate**:
+3. **Acquire the Certificate**:
    Run this one-time command to get your certs:
 
    ```bash
    docker compose run --rm certbot certonly \
      --webroot \
      --webroot-path=/var/www/certbot \
-     --email YOUR_EMAIL@example.com \
+     --email panida.rum@ku.th \
      --agree-tos \
      --no-eff-email \
-     -d lab067.kasetsart.university
+     -d lab072.kasetsart.university
    ```
 
-3. **Reload Nginx**:
-   Now that the certificates exist in `./certbot/conf/live/`, reload Nginx to apply them:
+4. **Uncomment the port 443 block** in `nginx/conf.d/default.conf` now that the cert files exist.
+
+5. **Restart Nginx** to apply the HTTPS config:
    ```bash
+   docker compose down
    docker compose up -d
-   docker compose exec nginx nginx -s reload
    ```
 
 ### 3. Renewing Certificates
@@ -82,5 +92,31 @@ docker compose exec nginx nginx -s reload
 You can automate this by adding a cron job (`crontab -e`):
 
 ```cron
+0 3 * * * cd /path/to/tls-automation && ./renew.sh
+```
+
+Or manually:
+```cron
 0 3 * * * cd /path/to/tls-automation && docker compose run --rm certbot renew && docker compose exec nginx nginx -s reload
+```
+
+## Modern SSL Configuration
+
+The nginx configuration now includes:
+
+1. **TLS 1.2 and 1.3 only** - No older, insecure protocols
+2. **Strong cipher suites** - Modern ciphers with forward secrecy
+3. **HSTS** - Strict-Transport-Security header with 2-year max-age
+4. **OCSP stapling** - For faster certificate validation (when supported)
+5. **HTTP → HTTPS redirect** - All HTTP traffic is redirected to HTTPS
+
+## Testing
+
+Test your SSL configuration with:
+```bash
+# Test with SSL Labs
+https://www.ssllabs.com/ssltest/analyze.html?d=lab072.kasetsart.university
+
+# Test with openssl
+echo | openssl s_client -connect lab072.kasetsart.university:443 -servername lab072.kasetsart.university
 ```
